@@ -11,6 +11,7 @@ Google 스타일 Docstring, snake_case, geo 별칭)을 따릅니다.
 """
 
 from typing import List, Tuple, Optional, Union, Any
+import math
 
 import Rhino
 import Rhino.Geometry as geo
@@ -208,6 +209,10 @@ def get_source_centerlines(doc: Rhino.RhinoDoc) -> List[Tuple[geo.Curve, float]]
         if doc is None:
             return results
 
+        # 문서 공차 및 폴리라인 근사에 사용할 세그먼트 길이 결정
+        tol = _get_model_tol(doc)
+        default_seg_len = max(0.5, float(tol) * 10.0)
+
         parent_idx = doc.Layers.FindByFullPath(LAYER_SRC_CENTERLINE_PARENT, -1)
         parent_layer_id = None if parent_idx == -1 else doc.Layers[parent_idx].Id
         debug_print(
@@ -250,10 +255,28 @@ def get_source_centerlines(doc: Rhino.RhinoDoc) -> List[Tuple[geo.Curve, float]]
                     try:
                         geom = obj_ref.Geometry
                         if isinstance(geom, geo.Curve) and geom.IsValid:
-                            # 복사본으로 유지 (잠재적 변형 대비)
-                            results.append((geom.DuplicateCurve(), total_width))
-                            valid_found = True
-                            added_count += 1
+                            # 커브를 폴리라인 근사로 변환하여 처리 (곡선에서 확장 이슈 방지)
+                            poly_crv = None
+                            try:
+                                poly_crv = _to_polyline_curve(
+                                    geom, default_seg_len, tol
+                                )
+                            except Exception:
+                                poly_crv = None
+
+                            if poly_crv and getattr(poly_crv, "IsValid", True):
+                                results.append((poly_crv, total_width))
+                                valid_found = True
+                                added_count += 1
+                                continue
+
+                            # 폴리라인 변환이 실패하면 원본 커브의 복제본을 사용
+                            try:
+                                results.append((geom.DuplicateCurve(), total_width))
+                                valid_found = True
+                                added_count += 1
+                            except Exception:
+                                continue
                     except Exception:
                         continue
 
@@ -311,8 +334,14 @@ def _get_curve_plane(curve: geo.Curve) -> geo.Plane:
 
 def _offset_curve(curve: geo.Curve, dist: float, tol: float) -> Optional[geo.Curve]:
     """커브를 주어진 거리만큼 오프셋한 결과 중 대표 커브를 반환합니다."""
-    if not curve or dist == 0.0:
-        return curve
+    if not curve:
+        return None
+    if dist == 0.0:
+        # 0 오프셋은 원 커브의 복제본을 반환하여 부작용을 피합니다.
+        try:
+            return curve.DuplicateCurve()
+        except Exception:
+            return curve
     try:
         plane = _get_curve_plane(curve)
         # RhinoCommon Offset은 List[Curve] 반환
@@ -365,6 +394,104 @@ def _loft_between(curve_a: geo.Curve, curve_b: geo.Curve) -> Optional[geo.Surfac
         pass
 
     return None
+
+
+def create_band_surface(
+    center_curve: geo.Curve, dist_a: float, dist_b: float, tol: float
+) -> Optional[geo.Surface]:
+    """원본 중심선으로부터 두 거리 구간 [dist_a, dist_b] 사이의 띠(밴드) Surface 생성.
+
+    dist_a, dist_b는 원본 중심선 기준의 오프셋 거리입니다. 예:
+    - 단일 중앙선: [-w/2, +w/2]
+    - 이중 중앙선(3차선 이상): [0, +w], [-w, 0]
+
+    Args:
+        center_curve (geo.Curve): 기준 중심선.
+        dist_a (float): 첫 번째 오프셋 거리(원본 기준). 0이면 원 커브 사용.
+        dist_b (float): 두 번째 오프셋 거리(원본 기준). 0이면 원 커브 사용.
+        tol (float): 문서 공차.
+
+    Returns:
+        Optional[geo.Surface]: 생성된 Surface. 실패 시 None.
+    """
+    if not center_curve:
+        return None
+
+    try:
+        crv_a = _offset_curve(center_curve, float(dist_a), tol)
+        crv_b = _offset_curve(center_curve, float(dist_b), tol)
+        if not crv_a or not crv_b:
+            return None
+        return _loft_between(crv_a, crv_b)
+    except Exception:
+        return None
+
+
+def _to_polyline_curve(
+    curve: geo.Curve, segment_length: float, tol: float
+) -> Optional[geo.Curve]:
+    """커브를 일정 길이 간격으로 샘플링하여 PolylineCurve로 근사합니다.
+
+    segment_length: 각 분할 세그먼트의 길이(모델 단위).
+    tol: 문서 공차 (fallback 및 계산에 사용).
+    """
+    if curve is None:
+        return None
+    try:
+        # 이미 폴리라인 커브라면 복제 반환
+        if isinstance(curve, geo.PolylineCurve):
+            return curve.DuplicateCurve()
+
+        length = curve.GetLength()
+        if not length or length <= 0.0:
+            return curve.DuplicateCurve()
+
+        # 안전한 세그먼트 길이
+        seg_len = (
+            float(segment_length)
+            if segment_length and segment_length > 0.0
+            else max(0.5, tol * 10.0)
+        )
+
+        # params: 시작점을 포함하는 파라미터 리스트
+        params = curve.DivideByLength(seg_len, True)
+        if not params:
+            # fallback: DivideByCount
+            count = max(2, int(math.ceil(length / seg_len)))
+            params = curve.DivideByCount(count, True)
+
+        pts = []
+        for t in params:
+            try:
+                pts.append(curve.PointAt(float(t)))
+            except Exception:
+                continue
+
+        # ensure start and end points included
+        try:
+            dom = curve.Domain
+            start_pt = curve.PointAt(dom.Min)
+            end_pt = curve.PointAt(dom.Max)
+            if not pts or (pts and pts[0].DistanceTo(start_pt) > tol * 1e-3):
+                pts.insert(0, start_pt)
+            if pts[-1].DistanceTo(end_pt) > tol * 1e-3:
+                pts.append(end_pt)
+        except Exception:
+            pass
+
+        if len(pts) < 2:
+            return curve.DuplicateCurve()
+
+        pl = geo.Polyline(pts)
+        if pl.IsValid:
+            return geo.PolylineCurve(pl)
+    except Exception:
+        pass
+
+    try:
+        return curve.DuplicateCurve()
+    except Exception:
+        return None
 
 
 def create_line_surface(
@@ -427,21 +554,24 @@ def create_centerlines(
     tol = _get_model_tol(sc.doc if hasattr(sc, "doc") else None)
 
     try:
+        half = 0.5 * float(line_width)
         if num_lanes == 2:
-            srf = create_line_surface(centerline_curve, line_width)
+            # 원본 중심선을 정확히 중심으로 하는 단일 밴드 [-w/2, +w/2]
+            srf = create_band_surface(centerline_curve, -half, +half, tol)
             if srf:
                 out.append(srf)
             debug_print("[centerline] lanes=2 surfaces=", len(out))
             return out
 
         if num_lanes > 2:
-            off = 0.5 * float(line_width)
-            left = _offset_curve(centerline_curve, +off, tol)
-            right = _offset_curve(centerline_curve, -off, tol)
-            for crv in (left, right):
-                if crv is None:
-                    continue
-                srf = create_line_surface(crv, line_width)
+            # 원본 중심선과 정확히 일치하는 경계(중앙선)를 기준으로 좌/우 밴드 생성
+            left_band = create_band_surface(
+                centerline_curve, 0.0, float(line_width), tol
+            )
+            right_band = create_band_surface(
+                centerline_curve, -float(line_width), 0.0, tol
+            )
+            for srf in (left_band, right_band):
                 if srf:
                     out.append(srf)
             debug_print("[centerline] lanes=", num_lanes, "surfaces=", len(out))
